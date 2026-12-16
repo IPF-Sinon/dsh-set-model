@@ -1,11 +1,41 @@
-import { Session, SessionSeq } from "@deepseek-ai/dsh-session";
-import type { SessionEvent } from "@deepseek-ai/dsh-session";
-import type { Agent } from "@deepseek-ai/dsh-agent";
+import { buildSessionHeader, deriveEventMessage } from "@deepseek-ai/dsh-session";
+import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
+import { AgentModel, modelSelectionProjectionDefinition, type Agent } from "@deepseek-ai/dsh-agent";
 import type { Context } from "@deepseek-ai/cordis";
 import { Config, type SetModelLiveConfig } from "../src/config.js";
 
 export function createMockSession(id: string = "test-session-1"): Session {
-	return Session.create(id as never);
+	const events: SessionEvent[] = [];
+	return {
+		id,
+		header: buildSessionHeader(id as never),
+		get seq() { return events.length; },
+		append(type: string, data: unknown, opts: object = {}) {
+			const event = { type, data, seq: events.length, time: Date.now(), ...opts } as SessionEvent;
+			events.push(event);
+			return event;
+		},
+		snapshotEvents: () => [...events],
+		requestHeader: () => [...events].reverse().find((event) => event.type === "request/header")?.data.header,
+		deriveMessages: () => events.map((event) => deriveEventMessage(event)).filter(Boolean)
+	} as unknown as Session;
+}
+
+/** Synchronous effect ownership fixture, including removal on either owner. */
+function effectOwner() {
+	const effects = new Set<() => void>();
+	return {
+		effect(fn: () => (() => void)) {
+			const cleanup = fn();
+			const dispose = () => {
+				if (!effects.delete(dispose)) return;
+				cleanup();
+			};
+			effects.add(dispose);
+			return dispose;
+		},
+		disposeEffects() { for (const dispose of [...effects].reverse()) dispose(); }
+	};
 }
 
 /**
@@ -99,7 +129,8 @@ export function createMockContext(): {
 		logger: {
 			info: () => {},
 			warn: () => {},
-			error: () => {}
+			error: () => {},
+			debug: () => {}
 		},
 		llm: {
 			listProviders: () => providers,
@@ -141,8 +172,19 @@ export function createMockContext(): {
 		},
 		sessionProjections: {
 			states: new Map<string, any>(),
-			stateOf(session: any, key: string) {
-				return this.states.get(`${session.id || session}:${key}`);
+			getProjections(session: any, keys: string[]) {
+				const values: Record<string, any> = {};
+				const meta: Record<string, any> = {};
+				for (const key of keys) {
+					const state = this.states.has(`${session.id}:${key}`)
+						? this.states.get(`${session.id}:${key}`)
+						: key === "plan" ? { active: false } : undefined;
+					if (state !== undefined) {
+						values[key] = state;
+						meta[key] = { registered: true, error: false, seq: -1, stateVersion: 1 };
+					}
+				}
+				return { values, meta, asOfSeq: -1 };
 			},
 			setState(session: any, key: string, state: any) {
 				this.states.set(`${session.id || session}:${key}`, state);
@@ -155,9 +197,15 @@ export function createMockContext(): {
 			})
 		},
 		agents: {
-			rootsList: [] as Agent[],
-			roots() {
-				return this.rootsList;
+			agentsList: [] as Agent[],
+			list() {
+				return [...this.agentsList];
+			}
+		},
+		subagents: {
+			parents: new Map<Agent, Agent>(),
+			rootOf(agent: Agent) {
+				return this.parents.get(agent) ?? agent;
 			}
 		},
 		systemPrompt: {
@@ -179,10 +227,7 @@ export function createMockContext(): {
 				return () => {};
 			}
 		},
-		effect(fn: () => unknown) {
-			const dispose = fn();
-			return typeof dispose === "function" ? dispose : () => {};
-		},
+		...effectOwner(),
 		get(_name: string, _strict?: boolean) {
 			// 懒取服务：测试环境没有 connection 等宿主服务，一律返回 undefined。
 			return undefined;
@@ -213,6 +258,7 @@ export function createMockContext(): {
 export function createMockAgent(session: Session, ctx: Context, options: any = {}): Agent {
 	const registeredTools = new Map<string, any>();
 	const agent: any = {
+		id: session.id,
 		session,
 		options: {
 			provider: "deepseek",
@@ -220,6 +266,7 @@ export function createMockAgent(session: Session, ctx: Context, options: any = {
 			...options
 		},
 		ctx: {
+			...effectOwner(),
 			tools: {
 				register(tool: any) {
 					registeredTools.set(tool.name, tool);
@@ -233,5 +280,9 @@ export function createMockAgent(session: Session, ctx: Context, options: any = {
 			}
 		}
 	};
+	agent.model = new AgentModel(() => {
+		const definition = modelSelectionProjectionDefinition;
+		return eventsOf(session).reduce(definition.apply, definition.init(session.header, 0 as never));
+	}, session, agent.options);
 	return agent as Agent;
 }

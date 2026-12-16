@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { UserMessage } from "@deepseek-ai/dsh-llm";
+import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import {
 	JevInferenceManager,
 	extractJevContext,
@@ -624,5 +625,125 @@ test("runJevModelInference works independently when toolEnabled is false", async
 		assert.equal(selectionEvent.data.model, "deepseek-reasoner");
 	} finally {
 		globalThis.fetch = originalFetch;
+	}
+});
+
+test("runJevModelInference: skips a true child but permits an ordinary fork with parentSession", async () => {
+	const { ctx } = createMockContext();
+	const root = createMockAgent(createMockSession("jev-root"), ctx);
+	const childSession = createMockSession("jev-child");
+	Object.assign(childSession.header, { parentSession: root.id, origin: "subagent" });
+	const child = createMockAgent(childSession, ctx);
+	(ctx as any).subagents.parents.set(child, root);
+	const forkSession = createMockSession("jev-fork");
+	Object.assign(forkSession.header, { parentSession: root.id, origin: "side" });
+	const fork = createMockAgent(forkSession, ctx);
+	const prompt = createUserMessage({ content: [{ type: "text", text: "分析复杂架构" }], source: { kind: "user" } });
+	const config = resolveConfig({ presets: samplePresets, jevEnabled: true, jevApiKey: "test-key" });
+	const originalFetch = globalThis.fetch;
+	let requests = 0;
+	try {
+		globalThis.fetch = (async () => {
+			requests++;
+			return { ok: true, json: async () => ({ answers: { preset: { type: "choice", choice: "reasoning", confidence: 0.95 } } }) };
+		}) as any;
+		assert.equal(await runJevModelInference(ctx, child, [prompt], config), false);
+		assert.equal(requests, 0);
+		assert.equal(await runJevModelInference(ctx, fork, [prompt], config), true);
+		assert.equal(requests, 1);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test("runJevModelInference: rechecks Plan and stopped projection after awaiting Jev", async () => {
+	for (const stopped of [false, true]) {
+		const { ctx } = createMockContext();
+		const session = createMockSession(`jev-plan-recheck-${stopped}`);
+		const agent = createMockAgent(session, ctx);
+		const config = resolveConfig({ presets: samplePresets, jevEnabled: true, jevApiKey: "test-key" });
+		const originalFetch = globalThis.fetch;
+		try {
+			globalThis.fetch = (async () => {
+				if (stopped) {
+					(ctx as any).sessionProjections.getProjections = () => ({ values: { plan: { active: false } }, meta: { plan: { error: true } } });
+				} else {
+					(ctx as any).sessionProjections.setState(session, "plan", { active: true });
+				}
+				return { ok: true, json: async () => ({ answers: { preset: { type: "choice", choice: "reasoning", confidence: 0.95 } } }) };
+			}) as any;
+			assert.equal(await runJevModelInference(ctx, agent, [createUserMessage({ content: [{ type: "text", text: "分析架构" }], source: { kind: "user" } })], config), false);
+			assert.equal(eventsOf(session).filter((e) => e.type === "model/selection").length, 0);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	}
+});
+
+test("runJevModelInference: canceled or superseded responses cannot commit even if fetch ignores abort", async () => {
+	for (const cancel of [false, true]) {
+		const { ctx } = createMockContext();
+		const session = createMockSession(`jev-stale-${cancel}`);
+		const agent = createMockAgent(session, ctx);
+		const manager = new JevInferenceManager();
+		const config = resolveConfig({ presets: samplePresets, jevEnabled: true, jevApiKey: "test-key" });
+		const originalFetch = globalThis.fetch;
+		try {
+			globalThis.fetch = (async () => {
+				if (cancel) manager.abortAll();
+				manager.nextGeneration(session.id);
+				return { ok: true, json: async () => ({ answers: { preset: { type: "choice", choice: "reasoning", confidence: 0.95 } } }) };
+			}) as any;
+			assert.equal(await runJevModelInference(ctx, agent, [createUserMessage({ content: [{ type: "text", text: "分析架构" }], source: { kind: "user" } })], config, manager), false);
+			assert.equal(eventsOf(session).filter((e) => e.type === "model/selection").length, 0);
+		} finally {
+			manager.abortAll();
+			globalThis.fetch = originalFetch;
+		}
+	}
+});
+
+test("runJevModelInference: final fence rejects changes while model validation is pending", async () => {
+	for (const change of ["abort", "generation", "disable", "plan", "child"]) {
+		const { ctx } = createMockContext();
+		const session = createMockSession(`jev-validation-${change}`);
+		const agent = createMockAgent(session, ctx);
+		const manager = new JevInferenceManager();
+		let enabled = true;
+		const config = () => resolveConfig({ presets: samplePresets, jevEnabled: enabled, jevApiKey: "test-key" });
+		let reachedValidation!: () => void;
+		const started = new Promise<void>((resolve) => { reachedValidation = resolve; });
+		let releaseValidation!: () => void;
+		const pending = new Promise<void>((resolve) => { releaseValidation = resolve; });
+		const llm = ctx.llm as any;
+		const validate = llm.resolveCallConfig.bind(llm);
+		llm.resolveCallConfig = async (candidate: any) => {
+			reachedValidation();
+			await pending;
+			return validate(candidate);
+		};
+		const originalFetch = globalThis.fetch;
+		try {
+			globalThis.fetch = (async () => ({
+				ok: true,
+				json: async () => ({ answers: { preset: { type: "choice", choice: "reasoning", confidence: 0.95 } } })
+			})) as any;
+			const inference = runJevModelInference(ctx, agent, [createUserMessage({
+				content: [{ type: "text", text: "分析复杂架构" }], source: { kind: "user" }
+			})], config, manager);
+			await started;
+			if (change === "abort") manager.abortAll();
+			else if (change === "generation") manager.nextGeneration(session.id);
+			else if (change === "disable") enabled = false;
+			else if (change === "plan") (ctx as any).sessionProjections.setState(session, "plan", { active: true });
+			else (ctx as any).subagents.parents.set(agent, createMockAgent(createMockSession("new-parent"), ctx));
+			releaseValidation();
+			assert.equal(await inference, false, change);
+			assert.equal(eventsOf(session).filter((event) => event.type === "model/selection").length, 0, change);
+		} finally {
+			releaseValidation();
+			manager.abortAll();
+			globalThis.fetch = originalFetch;
+		}
 	}
 });

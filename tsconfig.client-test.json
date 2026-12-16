@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.client.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noEmit": false,
+    "outDir": "./dist-client-test",
+    "types": ["node"]
+  },
+  "include": ["src/client", "test/client*.test.tsx"],
+  "exclude": []
+}

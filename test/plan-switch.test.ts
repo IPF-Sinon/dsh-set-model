@@ -7,7 +7,7 @@ test("Plan Mode Auto-Transition: entering Plan Mode auto-switches model, exiting
 	const mock = createMockContext();
 	const session = createMockSession("plan-session-1");
 	const agent = createMockAgent(session, mock.ctx, { provider: "deepseek", model: "deepseek-chat" });
-	(mock.ctx.agents as any).rootsList = [agent];
+	(mock.ctx.agents as any).agentsList = [agent];
 
 	let preStepHook: any = null;
 	(mock.ctx as any).on = (event: string, handler: any) => {
@@ -77,4 +77,41 @@ test("Plan Mode Auto-Transition: entering Plan Mode auto-switches model, exiting
 	const restored: any = allSelectionEvents[1]?.data;
 	assert.equal(restored.provider, "deepseek");
 	assert.equal(restored.model, "deepseek-chat");
+});
+
+test("Plan projection failures skip policy and preserve stashed selection for a later valid exit", async () => {
+	const { ctx } = createMockContext();
+	const session = createMockSession("plan-error-restore");
+	const agent = createMockAgent(session, ctx);
+	(ctx.agents as any).agentsList = [agent];
+	let hook: any;
+	const warnings: string[] = [];
+	(ctx as any).logger.warn = (text: string) => warnings.push(text);
+	(ctx as any).on = (event: string, handler: any) => { if (event === "agent/pre-step") hook = handler; return () => {}; };
+	apply(ctx, liveConfig({ planModel: { provider: "deepseek", model: "deepseek-reasoner" } }));
+	const projections = (ctx as any).sessionProjections;
+	const validRead = projections.getProjections.bind(projections);
+	let calls = 0;
+	const next = async () => { calls++; return { kind: "enter", messages: [], startsRequestSeries: true }; };
+	const step = () => hook({ agent, messages: [], turn: 1, step: 2, signal: new AbortController().signal }, next);
+	await step();
+	projections.setState(session, "plan", { active: true });
+	await step();
+	assert.equal(agent.model.current()?.model, "deepseek-reasoner");
+	for (const snapshot of [
+		{ values: { plan: { active: false } }, meta: { plan: { error: true } } },
+		{ values: {}, meta: {} }
+	]) {
+		projections.getProjections = () => snapshot;
+		const decision = await step();
+		assert.equal(decision.startsRequestSeries, true, "next plugin's decision survives");
+		assert.equal(agent.model.current()?.model, "deepseek-reasoner");
+		assert.equal(eventsOf(session).filter((e) => e.type === "model/selection").length, 1);
+	}
+	assert.equal(warnings.length, 2);
+	projections.getProjections = validRead;
+	projections.setState(session, "plan", { active: false });
+	await step();
+	assert.equal(agent.model.current()?.model, "deepseek-chat");
+	assert.equal(calls, 5);
 });

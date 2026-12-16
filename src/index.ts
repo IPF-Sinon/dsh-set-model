@@ -4,6 +4,7 @@ import type { UserMessage } from "@deepseek-ai/dsh-llm";
 // Optional settings type augmentation, plus the Loader's `loader/volatile-update` declaration.
 import type {} from "@deepseek-ai/dsh-settings";
 import type {} from "@deepseek-ai/cordis-plugin-loader";
+import type {} from "@deepseek-ai/dsh-subagent";
 import { Config, snapshotConfig, type ResolvedSetModelConfig, type SetModelLiveConfig } from "./config.js";
 import {
 	applyModelSelection,
@@ -127,28 +128,27 @@ export function apply(ctx: Context, initialConfig: SetModelLiveConfig) {
 		text: (context) => {
 			if (!context.agent) return "";
 			const config = current();
-			const selection = resolveCurrentSelection(context.agent, ctx);
+			const selection = context.modelSelection ?? resolveCurrentSelection(context.agent, ctx);
 			const preset = matchPreset(config.presets, selection);
 			const effort = selection.reasoningEffort ? ` · reasoning: ${selection.reasoningEffort}` : "";
 			const presetLabel = preset ? ` · preset: ${preset.id}` : "";
-			const planStatus = isPlanModeActive(context.agent, ctx) ? " [Plan Mode Active]" : "";
+			let planStatus = "";
+			try {
+				planStatus = isPlanModeActive(context.agent, ctx) ? " [Plan Mode Active]" : "";
+			} catch {
+				planStatus = " [Plan Mode Unknown]";
+			}
 			return `[Current active model: ${selection.provider}/${selection.model}${effort}${presetLabel}${planStatus}]`;
 		}
 	});
 
 	// 4. Model tools for root agents. Which tools exist depends on mode /
 	// enableAgentTools, so the set is rebuilt whenever the live values change.
-	const agentTools = new WeakMap<Agent, Array<() => void>>();
+	const agentTools = new WeakMap<Agent, () => void | Promise<void>>();
 
-	// DSH 0.2.2 replaced AgentRegistry.roots() with list(); subagent roots are
-	// identified through ctx.subagents.rootOf(). Keep the old path for 0.2.1.
 	const isRootAgent = (agent: Agent): boolean => {
-		const agents = ctx.agents as unknown as { roots?: () => Agent[] };
-		if (typeof agents.roots === "function") return agents.roots().includes(agent);
-		const subagents = (ctx as unknown as { subagents?: { rootOf?: (agent: Agent) => Agent } }).subagents;
-		if (typeof subagents?.rootOf !== "function") return true;
 		try {
-			return subagents.rootOf(agent) === agent;
+			return ctx.subagents.rootOf(agent) === agent;
 		} catch {
 			// A child is briefly visible through agent/created before its runtime
 			// owner is registered; rootOf() throws then. It is not a root yet.
@@ -156,25 +156,11 @@ export function apply(ctx: Context, initialConfig: SetModelLiveConfig) {
 		}
 	};
 
-	const listRootAgents = (): Agent[] => {
-		const agents = ctx.agents as unknown as { roots?: () => Agent[]; list?: () => Agent[] };
-		if (typeof agents.roots === "function") return agents.roots();
-		if (typeof agents.list !== "function") return [];
-		const subagents = (ctx as unknown as { subagents?: { rootOf?: (agent: Agent) => Agent } }).subagents;
-		const all = agents.list();
-		if (typeof subagents?.rootOf !== "function") return all;
-		return all.filter((agent) => {
-			try {
-				return subagents.rootOf!(agent) === agent;
-			} catch {
-				return false;
-			}
-		});
-	};
+	const listRootAgents = (): Agent[] => ctx.agents.list().filter(isRootAgent);
 
 	const registerToolsForAgent = (agent: Agent) => {
 		if (!isRootAgent(agent)) return;
-		for (const dispose of agentTools.get(agent) ?? []) dispose();
+		agentTools.get(agent)?.();
 		agentTools.delete(agent);
 
 		const config = current();
@@ -184,7 +170,10 @@ export function apply(ctx: Context, initialConfig: SetModelLiveConfig) {
 		if (factories.length === 0) return;
 		agentTools.set(
 			agent,
-			factories.map((factory) => agent.ctx.tools.register(factory(ctx, current)))
+			ctx.effect(() => agent.ctx.effect(() => {
+				const disposers = factories.map((factory) => agent.ctx.tools.register(factory(ctx, current)));
+				return () => { for (const dispose of disposers) dispose(); };
+			}))
 		);
 	};
 
@@ -216,10 +205,10 @@ export function apply(ctx: Context, initialConfig: SetModelLiveConfig) {
 			const agent = payload.agent;
 			const session = agent?.session;
 
-			if (session && (ctx as any).sessionProjections) {
-				const planState = (ctx as any).sessionProjections.stateOf(session, "plan");
-				if (planState !== undefined) {
-					const isPlanActive = Boolean(planState.active);
+			try {
+				if (!agent || !session || !isRootAgent(agent)) return next();
+				const isPlanActive = isPlanModeActive(agent, ctx);
+				{
 					let track = sessionPlanStates.get(session);
 
 					if (track === undefined) {
@@ -237,7 +226,7 @@ export function apply(ctx: Context, initialConfig: SetModelLiveConfig) {
 						if (target !== undefined) {
 							try {
 								await applyModelSelection(agent, ctx, target.selection, config.allowedProviders);
-								ctx.logger?.info(`dsh-set-model: entered Plan Mode, auto-switched to ${target.label}`);
+								ctx.logger?.info(`dsh-set-model: entered Plan Mode, selected ${target.label} for the next unprepared step`);
 							} catch (err) {
 								ctx.logger?.warn(
 									`dsh-set-model: failed to auto-switch to plan model: ${err instanceof Error ? err.message : String(err)}`
@@ -256,7 +245,7 @@ export function apply(ctx: Context, initialConfig: SetModelLiveConfig) {
 							try {
 								await applyModelSelection(agent, ctx, stashed, config.allowedProviders);
 								ctx.logger?.info(
-									`dsh-set-model: exited Plan Mode, auto-restored previous model: ${stashed.provider}/${stashed.model}`
+									`dsh-set-model: exited Plan Mode, selected previous model ${stashed.provider}/${stashed.model} for the next unprepared step`
 								);
 							} catch (err) {
 								ctx.logger?.warn(
@@ -266,17 +255,13 @@ export function apply(ctx: Context, initialConfig: SetModelLiveConfig) {
 						}
 					}
 				}
-			}
 
-			// 6. Jev auto model switching on turn start (step 1 in host loop), bypassed if Plan Mode is active
-			if (payload.step === 1 && agent && !isPlanModeActive(agent, ctx)) {
-				try {
+				// The driver already captured this step's selection; this affects the next preparation.
+				if (payload.step === 1 && !isPlanActive) {
 					await runJevModelInference(ctx, agent, payload.messages, current);
-				} catch (err) {
-					ctx.logger?.warn(
-						`dsh-set-model: Jev inference error: ${err instanceof Error ? err.message : String(err)}`
-					);
 				}
+			} catch (err) {
+				ctx.logger?.warn(`dsh-set-model: skipping model policy: ${err instanceof Error ? err.message : String(err)}`);
 			}
 
 			return next();

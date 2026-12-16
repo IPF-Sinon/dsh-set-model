@@ -123,11 +123,7 @@ test("Tools: switch_preset rejects an unknown preset and lists the available one
 test("Tools: list_presets reports the roster and the running preset", async () => {
 	const mock = createMockContext();
 	const session = createMockSession("preset-s3");
-	const agent = createMockAgent(session, mock.ctx);
-	(mock.ctx as any).sessionProjections.setState(session, "modelSelection", {
-		lastUsed: null,
-		pending: { provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "max" }
-	});
+	const agent = createMockAgent(session, mock.ctx, { provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "max" });
 	(mock.ctx as any).sessionProjections.setState(session, "plan", { active: true });
 
 	const tool = listPresetsTool(mock.ctx, presetConfig);

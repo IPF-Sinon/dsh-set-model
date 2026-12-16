@@ -6,12 +6,13 @@
  * re-applies the plugin on every settings change, so edits take effect live.
  *
  * Provider, model and reasoning-effort fields are pickers fed by the browser
- * model catalog (`session/modelCatalog`), with the stored value kept as a
+ * model catalog (`models/catalog`), with the stored value kept as a
  * fallback option so a currently-unavailable route is never silently dropped.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactElement, ReactNode } from "react";
+import type { ModelCatalog, ModelCatalogModel, ModelProviderGroup } from "@deepseek-ai/dsh-api-settings-controller/types";
 
 /** Settings namespace of this plugin = its profile loader entry id. */
 const NS = "set-model";
@@ -23,32 +24,16 @@ const DEFAULT_JEV_CONFIDENCE_THRESHOLD = 0.7;
 /** Reasoning depths DSH adapters understand, offered when no model is pinned to read capabilities from. */
 const REASONING_EFFORT_IDS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
-export interface CatalogModel {
-	readonly id: string;
-	readonly name: string;
-	readonly description?: string;
-	readonly reasoning?: {
-		readonly efforts?: ReadonlyArray<{ readonly id: string; readonly name?: string }>;
-	};
-}
-
-export interface CatalogGroup {
-	readonly id: string;
-	readonly name: string;
-	readonly models: readonly CatalogModel[];
-}
-
-export interface ModelCatalogValue {
-	readonly groups: readonly CatalogGroup[];
-	readonly failures: ReadonlyArray<{ readonly id: string; readonly name: string; readonly message: string }>;
-}
+export type CatalogModel = ModelCatalogModel;
+export type CatalogGroup = ModelProviderGroup;
+export type ModelCatalogValue = ModelCatalog;
 
 export interface ModelPolicyRemote {
 	settings: {
 		describe(): Promise<{
 			ok: boolean;
 			error?: { message: string };
-			value?: { namespaces: Array<Record<string, unknown>> };
+			value?: { writable?: boolean; namespaces: Array<Record<string, unknown>> };
 		}>;
 		mutate(
 			ns: string,
@@ -56,8 +41,8 @@ export interface ModelPolicyRemote {
 			expectedRevision?: number
 		): Promise<{ ok: boolean; error?: { message: string }; value?: { revision?: number } }>;
 	};
-	session?: {
-		modelCatalog(): Promise<{ ok: boolean; error?: { message: string }; value?: ModelCatalogValue }>;
+	models?: {
+		catalog(): Promise<{ ok: boolean; error?: { message: string }; value?: ModelCatalogValue }>;
 	};
 }
 
@@ -87,6 +72,8 @@ export interface FormState {
 	allowedProviders: string;
 	jevEnabled: boolean;
 	jevApiKey: string;
+	jevApiKeyConfigured: boolean;
+	clearJevApiKey: boolean;
 	jevBaseUrl: string;
 	jevModel: string;
 	jevConfidenceThreshold: number;
@@ -108,6 +95,8 @@ function emptyForm(): FormState {
 		allowedProviders: "",
 		jevEnabled: false,
 		jevApiKey: "",
+		jevApiKeyConfigured: false,
+		clearJevApiKey: false,
 		jevBaseUrl: "",
 		jevModel: "",
 		jevConfidenceThreshold: DEFAULT_JEV_CONFIDENCE_THRESHOLD
@@ -143,7 +132,12 @@ export function readForm(source: Record<string, unknown> | undefined): FormState
 		enablePresetTools: section.enablePresetTools === true,
 		allowedProviders: Array.isArray(section.allowedProviders) ? section.allowedProviders.join(", ") : "",
 		jevEnabled: section.jevEnabled === true,
-		jevApiKey: text(section.jevApiKey),
+		// Never populate a password input from a settings response, even on older hosts.
+		jevApiKey: "",
+		jevApiKeyConfigured: Array.isArray(source?.secrets) && source.secrets.some((secret) =>
+			Array.isArray(secret?.path) && secret.path.length === 1 && secret.path[0] === "jevApiKey" && secret.set === true
+		),
+		clearJevApiKey: false,
 		jevBaseUrl: text(section.jevBaseUrl),
 		jevModel: text(section.jevModel),
 		jevConfidenceThreshold:
@@ -218,11 +212,13 @@ export function buildOps(state: FormState): Array<{ op: "set" | "unset"; path: s
 				.filter((entry) => entry !== "")
 		},
 		{ op: "set", path: ["jevEnabled"], value: state.jevEnabled },
-		{ op: "set", path: ["jevApiKey"], value: state.jevApiKey.trim() },
 		{ op: "set", path: ["jevBaseUrl"], value: state.jevBaseUrl.trim() },
 		{ op: "set", path: ["jevModel"], value: state.jevModel.trim() },
 		{ op: "set", path: ["jevConfidenceThreshold"], value: state.jevConfidenceThreshold }
 	];
+	if (state.clearJevApiKey || state.jevApiKey.trim() !== "") {
+		ops.push({ op: "set", path: ["jevApiKey"], value: state.clearJevApiKey ? "" : state.jevApiKey.trim() });
+	}
 
 	const planPreset = state.planPreset.trim();
 	ops.push(planPreset === "" ? { op: "unset", path: ["planPreset"] } : { op: "set", path: ["planPreset"], value: planPreset });
@@ -300,7 +296,10 @@ export function ModelPolicyPanel({ remote }: ModelPolicyPanelProps): ReactElemen
 	/** Namespace revision the loaded form was read at; fences each write. */
 	const revision = useRef<number | undefined>(undefined);
 	const [catalog, setCatalog] = useState<ModelCatalogValue | undefined>(undefined);
+	const [catalogError, setCatalogError] = useState<string | undefined>(undefined);
 	const [loaded, setLoaded] = useState(false);
+	const [canSave, setCanSave] = useState(false);
+	const [saving, setSaving] = useState(false);
 	const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string } | undefined>(undefined);
 	const [testingJev, setTestingJev] = useState(false);
 	const [jevTestResult, setJevTestResult] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -324,14 +323,21 @@ export function ModelPolicyPanel({ remote }: ModelPolicyPanelProps): ReactElemen
 	);
 
 	useEffect(() => {
+		let active = true;
+		setLoaded(false);
+		setCanSave(false);
+		setCatalog(undefined);
+		setCatalogError(undefined);
+		revision.current = undefined;
 		if (remote === undefined) {
 			setMessage({ kind: "err", text: "设置服务不可用。" });
 			setLoaded(true);
 			return;
 		}
-		remote.settings
-			.describe()
+		void Promise.resolve()
+			.then(() => remote.settings.describe())
 			.then((res) => {
+				if (!active) return;
 				if (!res.ok || res.value === undefined) {
 					setMessage({ kind: "err", text: res.error?.message ?? "读取设置失败。" });
 					setLoaded(true);
@@ -346,21 +352,28 @@ export function ModelPolicyPanel({ remote }: ModelPolicyPanelProps): ReactElemen
 				}
 				revision.current = typeof source["revision"] === "number" ? source["revision"] : undefined;
 				setState(readForm(source));
+				setCanSave(res.value.writable !== false);
+				setMessage(res.value.writable === false ? { kind: "err", text: "当前设置为只读，无法保存。" } : undefined);
 				setLoaded(true);
 			})
 			.catch((error: unknown) => {
+				if (!active) return;
 				setMessage({ kind: "err", text: error instanceof Error ? error.message : String(error) });
 				setLoaded(true);
 			});
 
 		void Promise.resolve()
-			.then(() => remote.session?.modelCatalog())
+			.then(() => remote.models?.catalog())
 			.then((res) => {
+				if (!active) return;
 				if (res?.ok && res.value !== undefined) setCatalog(res.value);
+				else setCatalogError(res?.error?.message ?? "模型目录不可用，已存路由仍可选择。");
 			})
-			.catch(() => {
-				// Picker data is a convenience; the stored route stays selectable as-is.
+			.catch((error: unknown) => {
+				if (!active) return;
+				setCatalogError(`读取模型目录失败：${error instanceof Error ? error.message : String(error)}`);
 			});
+		return () => { active = false; };
 	}, [remote]);
 
 	const patch = useCallback((changes: Partial<FormState>) => {
@@ -487,12 +500,13 @@ export function ModelPolicyPanel({ remote }: ModelPolicyPanelProps): ReactElemen
 	}, [state.jevBaseUrl, state.jevModel]);
 
 	const save = useCallback(async () => {
-		if (remote === undefined) return;
+		if (remote === undefined || !canSave || saving) return;
 		const problem = validate(state);
 		if (problem !== undefined) {
 			setMessage({ kind: "err", text: problem });
 			return;
 		}
+		setSaving(true);
 		try {
 			const res = await remote.settings.mutate(NS, buildOps(state), revision.current);
 			if (!res.ok) {
@@ -502,11 +516,19 @@ export function ModelPolicyPanel({ remote }: ModelPolicyPanelProps): ReactElemen
 			// The write bumped the revision; keep it so the next save is not
 			// refused as stale.
 			if (typeof res.value?.revision === "number") revision.current = res.value.revision;
+			setState((prev) => ({
+				...prev,
+				jevApiKeyConfigured: state.clearJevApiKey ? false : state.jevApiKey.trim() !== "" || prev.jevApiKeyConfigured,
+				...(prev.jevApiKey === state.jevApiKey ? { jevApiKey: "" } : {}),
+				clearJevApiKey: false
+			}));
 			flashSuccess("已保存并热生效。");
 		} catch (error: unknown) {
 			setMessage({ kind: "err", text: error instanceof Error ? error.message : String(error) });
+		} finally {
+			setSaving(false);
 		}
-	}, [remote, state, flashSuccess]);
+	}, [remote, state, canSave, saving, flashSuccess]);
 
 	if (!loaded && message === undefined) {
 		return <div style={{ padding: "12px 0", fontSize: "13px", opacity: 0.7 }}>加载模型策略…</div>;
@@ -520,6 +542,7 @@ export function ModelPolicyPanel({ remote }: ModelPolicyPanelProps): ReactElemen
 				<div style={{ fontSize: "12px", opacity: 0.75 }}>
 					模型档位（档位工具与 Jev 自动决策时生效）{failures.length > 0 ? ` · ${failures.length} 个 provider 目录加载失败` : ""}
 				</div>
+				{catalogError !== undefined && <div role="alert" style={{ fontSize: "12px", color: "#e06666" }}>{catalogError}</div>}
 				{state.presets.length === 0 ? (
 					<div style={{ fontSize: "13px", opacity: 0.6 }}>暂无档位——至少需要一条。</div>
 				) : (
@@ -731,14 +754,17 @@ export function ModelPolicyPanel({ remote }: ModelPolicyPanelProps): ReactElemen
 				{state.jevEnabled && (
 					<div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "4px" }}>
 						<div style={rowStyle}>
-							<Field label="Jev API Key（留空则读取环境变量 JEV_API_KEY）">
+							<Field label={`Jev API Key（${state.jevApiKeyConfigured ? "已配置" : "未配置"}；留空不修改，填入新值则替换）`}>
 								<input
 									type="password"
+									autoComplete="new-password"
 									style={inputStyle}
 									value={state.jevApiKey}
+									disabled={saving || state.clearJevApiKey}
 									placeholder="填入 Jev API Key..."
 									onChange={(event) => patch({ jevApiKey: event.target.value })}
 								/>
+								<span>未配置本地 Key 时读取环境变量 JEV_API_KEY。</span>
 							</Field>
 							<Field label="置信度阈值（0.0 ~ 1.0，默认 0.7）">
 								<input
@@ -755,6 +781,10 @@ export function ModelPolicyPanel({ remote }: ModelPolicyPanelProps): ReactElemen
 								/>
 							</Field>
 						</div>
+						<label style={{ display: "flex", gap: "6px", alignItems: "center", fontSize: "12px" }}>
+							<input type="checkbox" checked={state.clearJevApiKey} disabled={saving} onChange={(event) => patch({ clearJevApiKey: event.target.checked })} />
+							保存时清除已配置的 Jev API Key（之后仅读取环境变量 JEV_API_KEY）
+						</label>
 						<div style={rowStyle}>
 							<Field label="Jev Base URL（留空则使用 JEV_BASE_URL 或默认官方端点）">
 								<input
@@ -798,8 +828,8 @@ export function ModelPolicyPanel({ remote }: ModelPolicyPanelProps): ReactElemen
 			</div>
 
 			<div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-				<button style={buttonStyle} onClick={() => void save()}>
-					保存并生效
+				<button style={buttonStyle} disabled={!canSave || saving} onClick={() => void save()}>
+					{saving ? "保存中…" : "保存并生效"}
 				</button>
 				{message !== undefined && (
 					<span style={{ fontSize: "12px", color: message.kind === "ok" ? "#4caf7d" : "#e06666" }}>

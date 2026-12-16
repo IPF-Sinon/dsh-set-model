@@ -1,5 +1,6 @@
 import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
+import type {} from "@deepseek-ai/dsh-plan-mode/types";
 import { ReasoningEffortId } from "@deepseek-ai/dsh-llm";
 import { REASONING_EFFORTS } from "./config.js";
 
@@ -75,53 +76,20 @@ export function adaptReasoningEffort(
  * Resolve the current effective model selection for an agent session.
  */
 export function resolveCurrentSelection(agent: Agent, ctx: Context): ActiveModelSelection {
-	// 1. Pending selection recorded by the GUI model picker or a set_model call
-	const projectionState = (ctx as any).sessionProjections?.stateOf(agent.session, "modelSelection");
-	if (projectionState?.pending) {
-		return {
-			provider: projectionState.pending.provider,
-			model: projectionState.pending.model,
-			...(projectionState.pending.reasoningEffort ? { reasoningEffort: projectionState.pending.reasoningEffort } : {})
-		};
-	}
-
-	// 2. Route of the last logged request
-	const loggedHeader = agent.session.requestHeader();
-	if (loggedHeader?.config) {
-		const cfg = loggedHeader.config;
-		return {
-			provider: cfg.provider,
-			model: cfg.model,
-			...(cfg.reasoningEffort && loggedHeader.adapterDefaults?.reasoningEffort !== true
-				? { reasoningEffort: String(cfg.reasoningEffort) }
-				: {})
-		};
-	}
-
-	// 3. Deployment default model service
-	const defaultModel = (ctx as any).agentDefaultModel?.currentSelection?.();
-	if (defaultModel) {
-		return {
-			provider: defaultModel.provider,
-			model: defaultModel.model,
-			...(defaultModel.reasoningEffort ? { reasoningEffort: String(defaultModel.reasoningEffort) } : {})
-		};
-	}
-
-	// 4. Agent options: a fresh agent that has not sent a request yet
-	return {
-		provider: agent.options?.provider ?? "unknown",
-		model: agent.options?.model ?? "unknown",
-		...(agent.options?.reasoningEffort ? { reasoningEffort: String(agent.options.reasoningEffort) } : {})
-	};
+	const selection = agent.model.current();
+	if (!selection) throw new Error("Agent has no provider/model selection");
+	return { ...selection };
 }
 
 /**
  * Check if the session is currently in Plan Mode.
  */
 export function isPlanModeActive(agent: Agent, ctx: Context): boolean {
-	const planState = (ctx as any).sessionProjections?.stateOf(agent.session, "plan");
-	return planState?.active ?? false;
+	const snapshot = ctx.sessionProjections.getProjections(agent.session, ["plan"]);
+	if (!snapshot.meta.plan || snapshot.meta.plan.error || typeof snapshot.values.plan?.active !== "boolean") {
+		throw new Error("Plan projection is unavailable or stopped");
+	}
+	return snapshot.values.plan.active;
 }
 
 /**
@@ -131,7 +99,8 @@ export async function applyModelSelection(
 	agent: Agent,
 	ctx: Context,
 	target: TargetModelSelection,
-	allowedProviders: string[] = []
+	allowedProviders: string[] = [],
+	beforeCommit?: () => void
 ): Promise<ActiveModelSelection> {
 	const current = resolveCurrentSelection(agent, ctx);
 	const targetProvider = target.provider?.trim() || current.provider;
@@ -189,7 +158,12 @@ export async function applyModelSelection(
 		...(resolved.reasoningEffort ? { reasoningEffort: String(resolved.reasoningEffort) } : {})
 	};
 
-	agent.session.append("model/selection" as any, normalizedSelection as any);
+	beforeCommit?.();
+	agent.model.select({
+		provider: normalizedSelection.provider,
+		model: normalizedSelection.model,
+		...(normalizedSelection.reasoningEffort ? { reasoningEffort: ReasoningEffortId(normalizedSelection.reasoningEffort) } : {})
+	});
 
 	return normalizedSelection;
 }

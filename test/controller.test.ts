@@ -14,16 +14,13 @@ test("resolveCurrentSelection: fallbacks and projections", async () => {
 	const session = createMockSession("s1");
 	const agent = createMockAgent(session, mock.ctx, { provider: "deepseek", model: "deepseek-chat" });
 
-	// Default fallback to agentDefaultModel / options
+	// Fresh agents use their own options, not a deployment default.
 	const sel1 = resolveCurrentSelection(agent, mock.ctx);
 	assert.equal(sel1.provider, "deepseek");
 	assert.equal(sel1.model, "deepseek-chat");
 
 	// From modelSelection projection (pending)
-	(mock.ctx as any).sessionProjections.setState(session, "modelSelection", {
-		lastUsed: { provider: "deepseek", model: "deepseek-chat" },
-		pending: { provider: "anthropic", model: "claude-3-7-sonnet", reasoningEffort: "high" }
-	});
+	agent.model.select({ provider: "anthropic", model: "claude-3-7-sonnet", reasoningEffort: "high" as never });
 	const sel2 = resolveCurrentSelection(agent, mock.ctx);
 	assert.equal(sel2.provider, "anthropic");
 	assert.equal(sel2.model, "claude-3-7-sonnet");
@@ -60,6 +57,10 @@ test("applyModelSelection: validation and session event commit", async () => {
 	assert.equal(lastEvent.data.provider, "deepseek");
 	assert.equal(lastEvent.data.model, "deepseek-reasoner");
 	assert.equal(lastEvent.data.reasoningEffort, "max");
+	assert.deepEqual(agent.model.current(), switched);
+	await applyModelSelection(agent, mock.ctx, switched);
+	assert.equal(eventsOf(session).filter((event) => event.type === "model/selection").length, 1,
+		"an equal recorded selection is a host no-op");
 
 	// Whitelist rejection
 	await assert.rejects(
@@ -100,6 +101,44 @@ test("applyModelSelection: validation and session event commit", async () => {
 		},
 		/Current session token pressure \(70000 tokens\) exceeds target model context window/
 	);
+});
+
+test("resolveCurrentSelection: host priority is pending, last request, then live options", () => {
+	const { ctx } = createMockContext();
+	const session = createMockSession("selection-priority");
+	const agent = createMockAgent(session, ctx, { provider: "anthropic", model: "claude-3-5-sonnet" });
+	assert.equal(resolveCurrentSelection(agent, ctx).provider, "anthropic");
+	Object.assign(agent.options, { provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "max" });
+	assert.equal(resolveCurrentSelection(agent, ctx).reasoningEffort, "max");
+	session.append("request/header", {
+		header: {
+			config: { provider: "anthropic", model: "claude-3-7-sonnet", reasoningEffort: "high" as never },
+			adapterDefaults: { reasoningEffort: true }
+		}, reason: "initial"
+	});
+	assert.deepEqual(resolveCurrentSelection(agent, ctx), { provider: "anthropic", model: "claude-3-7-sonnet" });
+	agent.model.select({ provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "low" as never });
+	// A captured request still on A must not retire the next-step B selection.
+	session.append("request/header", {
+		header: { config: { provider: "anthropic", model: "claude-3-7-sonnet" } }, reason: "series"
+	});
+	assert.deepEqual(resolveCurrentSelection(agent, ctx), {
+		provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "low"
+	});
+	Object.assign(agent.options, { provider: "openai", model: "ignored-options" });
+	assert.equal(resolveCurrentSelection(agent, ctx).model, "deepseek-reasoner");
+});
+
+test("isPlanModeActive: missing and stopped projections are unknown, never inactive", () => {
+	const { ctx } = createMockContext();
+	const agent = createMockAgent(createMockSession("plan-projection-error"), ctx);
+	(ctx as any).sessionProjections.getProjections = (_session: unknown, keys: string[]) => {
+		assert.deepEqual(keys, ["plan"]);
+		return { values: { plan: { active: false } }, meta: { plan: { error: true } } };
+	};
+	assert.throws(() => isPlanModeActive(agent, ctx), /Plan projection/);
+	(ctx as any).sessionProjections.getProjections = () => ({ values: {}, meta: {} });
+	assert.throws(() => isPlanModeActive(agent, ctx), /Plan projection/);
 });
 
 test("listAvailableModels: returns catalog with capabilities", async () => {
@@ -166,10 +205,7 @@ test("applyModelSelection: adapts unsupported reasoningEffort instead of failing
 	assert.equal(s2.reasoningEffort, "max");
 
 	// 3. Switch from deepseek-reasoner (pending reasoningEffort: "max") to non-reasoning deepseek-chat -> strips effort
-	(mock.ctx as any).sessionProjections.setState(session, "modelSelection", {
-		lastUsed: null,
-		pending: { provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "max" }
-	});
+	agent.model.select({ provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "max" as never });
 	const s3 = await applyModelSelection(agent, mock.ctx, {
 		provider: "deepseek",
 		model: "deepseek-chat"

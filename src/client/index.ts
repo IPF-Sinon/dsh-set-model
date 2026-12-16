@@ -13,7 +13,7 @@
 import { ModelPolicyPanel, type ModelPolicyPanelProps } from "./panel.js";
 
 /** Required client services (fiber inject waiting — the runtime must be up first). */
-export const inject = ["slots", "remote", "remote.settings", "remote.session"];
+export const inject = ["slots", "remote", "remote.settings", "remote.models"];
 
 interface SectionEntry {
 	name: "settings.section";

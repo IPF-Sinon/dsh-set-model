@@ -7,7 +7,7 @@ import { createMockContext, createMockSession, createMockAgent, eventsOf, liveCo
 test("apply: free mode registers the model tools", () => {
 	const mock = createMockContext();
 	const agent = createMockAgent(createMockSession("mode-free"), mock.ctx);
-	(mock.ctx.agents as any).rootsList = [agent];
+	(mock.ctx.agents as any).agentsList = [agent];
 
 	apply(mock.ctx, liveConfig());
 
@@ -20,7 +20,7 @@ test("apply: free mode registers the model tools", () => {
 test("apply: each tool toggle registers exactly its own tool pair", () => {
 	const presetOnly = createMockContext();
 	const presetAgent = createMockAgent(createMockSession("tools-preset"), presetOnly.ctx);
-	(presetOnly.ctx.agents as any).rootsList = [presetAgent];
+	(presetOnly.ctx.agents as any).agentsList = [presetAgent];
 
 	apply(
 		presetOnly.ctx,
@@ -38,7 +38,7 @@ test("apply: each tool toggle registers exactly its own tool pair", () => {
 
 	const freeOnly = createMockContext();
 	const freeAgent = createMockAgent(createMockSession("tools-free"), freeOnly.ctx);
-	(freeOnly.ctx.agents as any).rootsList = [freeAgent];
+	(freeOnly.ctx.agents as any).agentsList = [freeAgent];
 
 	apply(freeOnly.ctx, liveConfig({ enableModelTools: true, enablePresetTools: false }));
 
@@ -50,7 +50,7 @@ test("apply: each tool toggle registers exactly its own tool pair", () => {
 test("apply: both tool toggles off registers nothing", () => {
 	const mock = createMockContext();
 	const agent = createMockAgent(createMockSession("tools-off"), mock.ctx);
-	(mock.ctx.agents as any).rootsList = [agent];
+	(mock.ctx.agents as any).agentsList = [agent];
 
 	apply(mock.ctx, liveConfig({ enableModelTools: false, enablePresetTools: false }));
 
@@ -64,7 +64,7 @@ test("apply: Plan Mode in preset mode switches by planPreset and restores on exi
 	const mock = createMockContext();
 	const session = createMockSession("plan-preset-1");
 	const agent = createMockAgent(session, mock.ctx, { provider: "deepseek", model: "deepseek-chat" });
-	(mock.ctx.agents as any).rootsList = [agent];
+	(mock.ctx.agents as any).agentsList = [agent];
 
 	let preStepHook: any = null;
 	(mock.ctx as any).on = (event: string, handler: any) => {
@@ -114,8 +114,8 @@ test("apply: Plan Mode in preset mode switches by planPreset and restores on exi
 test("apply: the runtime context line reports the running preset, effort included", () => {
 	const mock = createMockContext();
 	const agent = createMockAgent(createMockSession("context-line"), mock.ctx);
-	(mock.ctx.agents as any).rootsList = [agent];
-	(mock.ctx as any).agentDefaultModel.currentSelection = () => ({
+	(mock.ctx.agents as any).agentsList = [agent];
+	Object.assign(agent.options, {
 		provider: "deepseek",
 		model: "deepseek-reasoner",
 		reasoningEffort: "max"
@@ -136,7 +136,7 @@ test("apply: the runtime context line reports the running preset, effort include
 	assert.equal(line, "[Current active model: deepseek/deepseek-reasoner · reasoning: max · preset: deep]");
 
 	// A route no preset covers still renders, just without the preset segment.
-	(mock.ctx as any).agentDefaultModel.currentSelection = () => ({ provider: "cpa", model: "omni" });
+	Object.assign(agent.options, { provider: "cpa", model: "omni", reasoningEffort: undefined });
 	const contribution = (mock.ctx as any).systemPrompt.contexts[0];
 	assert.equal(contribution.text({ agent }), "[Current active model: cpa/omni]");
 
@@ -144,16 +144,14 @@ test("apply: the runtime context line reports the running preset, effort include
 	assert.equal(contribution.text({}), "");
 
 	// Plan Mode is appended to the same line.
-	(mock.ctx as any).sessionProjections = {
-		stateOf: (_session: unknown, kind: string) => (kind === "plan" ? { active: true } : undefined)
-	};
+	(mock.ctx as any).sessionProjections.setState(agent.session, "plan", { active: true });
 	assert.equal(contribution.text({ agent }), "[Current active model: cpa/omni [Plan Mode Active]]");
 });
 
 test("apply: a volatile-only settings write re-registers the tool set without a reload", () => {
 	const mock = createMockContext();
 	const agent = createMockAgent(createMockSession("tools-live"), mock.ctx);
-	(mock.ctx.agents as any).rootsList = [agent];
+	(mock.ctx.agents as any).agentsList = [agent];
 
 	const handlers = new Map<string, any>();
 	(mock.ctx as any).on = (event: string, handler: any) => {
@@ -195,11 +193,76 @@ test("apply: a volatile-only settings write re-registers the tool set without a 
 	assert.equal(agent.ctx.tools.get("list_presets"), undefined);
 });
 
+test("apply: root and ordinary fork get tools, true child and unregistered child do not", () => {
+	const { ctx } = createMockContext();
+	const root = createMockAgent(createMockSession("tools-root"), ctx);
+	const forkSession = createMockSession("tools-fork");
+	Object.assign(forkSession.header, { parentSession: root.id, origin: "side" });
+	const fork = createMockAgent(forkSession, ctx);
+	const child = createMockAgent(createMockSession("tools-child"), ctx);
+	const unpublished = createMockAgent(createMockSession("tools-unpublished"), ctx);
+	(ctx.agents as any).agentsList = [root, fork, child, unpublished];
+	(ctx as any).subagents.rootOf = (agent: any) => {
+		if (agent === unpublished) throw new Error("child runtime not attached");
+		return agent === child ? root : agent;
+	};
+	apply(ctx, liveConfig());
+	assert.ok(root.ctx.tools.get("set_model"));
+	assert.ok(fork.ctx.tools.get("set_model"));
+	assert.equal(child.ctx.tools.get("set_model"), undefined);
+	assert.equal(unpublished.ctx.tools.get("set_model"), undefined);
+});
+
+test("apply: plugin unload, reload and agent disposal remove tools without duplicate registrations", () => {
+	const { ctx } = createMockContext();
+	const agent = createMockAgent(createMockSession("tools-lifecycle"), ctx);
+	(ctx.agents as any).agentsList = [agent];
+	const tools = agent.ctx.tools as any;
+	const register = tools.register.bind(tools);
+	let active = 0;
+	tools.register = (tool: any) => {
+		assert.equal(tools.get(tool.name), undefined, "old registration is removed before replacement");
+		active++;
+		const release = register(tool);
+		let disposed = false;
+		return () => { if (!disposed) { disposed = true; active--; release(); } };
+	};
+	const handlers = new Map<string, any>();
+	(ctx as any).on = (event: string, handler: any) => { handlers.set(event, handler); return () => {}; };
+	const config = liveConfig();
+	apply(ctx, config);
+	assert.equal(active, 2);
+	handlers.get("loader/volatile-update")([]);
+	assert.equal(active, 2);
+	(ctx as any).disposeEffects();
+	assert.equal(active, 0);
+	assert.equal(tools.get("set_model"), undefined);
+	apply(ctx, config);
+	assert.equal(active, 2);
+	(agent.ctx as any).disposeEffects();
+	assert.equal(active, 0);
+	(ctx as any).disposeEffects();
+	assert.equal(active, 0, "second owner teardown is idempotent");
+});
+
+test("apply: runtime context reports captured A, not pending next-step B", () => {
+	const { ctx } = createMockContext();
+	const agent = createMockAgent(createMockSession("context-captured"), ctx);
+	apply(ctx, liveConfig());
+	const captured = agent.model.current();
+	agent.model.select({ provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "high" as never });
+	const context = (ctx as any).systemPrompt.contexts[0];
+	assert.equal(context.text({ agent, modelSelection: captured }), "[Current active model: deepseek/deepseek-chat]");
+	assert.match(context.text({ agent }), /deepseek\/deepseek-reasoner/);
+	(ctx as any).sessionProjections.getProjections = () => ({ values: {}, meta: {} });
+	assert.match(context.text({ agent, modelSelection: captured }), /Plan Mode Unknown/);
+});
+
 test("apply: Jev probe route is registered and serves the host-side probe result", async () => {
 	const mock = createMockContext();
 	const session = createMockSession("jev-probe-route");
 	const agent = createMockAgent(session, mock.ctx);
-	(mock.ctx.agents as any).rootsList = [agent];
+	(mock.ctx.agents as any).agentsList = [agent];
 	(mock.ctx as any).agentDefaultModel.currentSelection = () => ({ provider: "deepseek", model: "deepseek-chat" });
 
 	// Capture the route the plugin registers on the host connection service.
@@ -256,7 +319,7 @@ test("apply: Jev auto-switch operates at step 1 using payload.messages independe
 	const mock = createMockContext();
 	const session = createMockSession("jev-indep-1");
 	const agent = createMockAgent(session, mock.ctx, { provider: "deepseek", model: "deepseek-chat" });
-	(mock.ctx.agents as any).rootsList = [agent];
+	(mock.ctx.agents as any).agentsList = [agent];
 
 	let preStepHook: any = null;
 	(mock.ctx as any).on = (event: string, handler: any) => {
@@ -266,8 +329,10 @@ test("apply: Jev auto-switch operates at step 1 using payload.messages independe
 
 	const originalFetch = globalThis.fetch;
 	try {
-		globalThis.fetch = async () =>
-			({
+		let inferenceCalls = 0;
+		globalThis.fetch = async () => {
+			inferenceCalls++;
+			return {
 				ok: true,
 				json: async () => ({
 					answers: {
@@ -278,7 +343,8 @@ test("apply: Jev auto-switch operates at step 1 using payload.messages independe
 						}
 					}
 				})
-			}) as any;
+			} as any;
+		};
 
 		session.append("turn/start" as any, { turn: 1 } as any);
 		// 模拟宿主真实时序：当前回合 prompt 刚从 inbox claim，尚未写入 session
@@ -307,10 +373,11 @@ test("apply: Jev auto-switch operates at step 1 using payload.messages independe
 		assert.equal(agent.ctx.tools.get("switch_preset"), undefined);
 		assert.equal(agent.ctx.tools.get("set_model"), undefined);
 
-		// Execute pre-step at step 1 (real host turn-start step)
+		// The host captures A before pre-step; selecting B does not rewrite A.
+		const capturedFirst = agent.model.current();
 		assert.ok(preStepHook);
 		await preStepHook(
-			{ agent, messages: [currentPrompt as any], turn: 1, step: 1, signal: new AbortController().signal },
+			{ agent, messages: [currentPrompt as any], turn: 1, step: 1, modelSelection: capturedFirst, signal: new AbortController().signal },
 			async () => ({ kind: "continue" })
 		);
 
@@ -319,6 +386,12 @@ test("apply: Jev auto-switch operates at step 1 using payload.messages independe
 		assert.equal(selections.length, 1);
 		assert.equal(selections[0]?.data.model, "deepseek-reasoner");
 		assert.equal(selections[0]?.data.reasoningEffort, "high");
+		assert.equal(capturedFirst?.model, "deepseek-chat");
+		const capturedSecond = agent.model.current();
+		assert.equal(capturedSecond?.model, "deepseek-reasoner");
+		const contribution = (mock.ctx as any).systemPrompt.contexts[0];
+		assert.match(contribution.text({ agent, modelSelection: capturedFirst }), /deepseek\/deepseek-chat/);
+		assert.match(contribution.text({ agent, modelSelection: capturedSecond }), /deepseek\/deepseek-reasoner/);
 
 		// Execute pre-step at step 2 (subsequent steps must not re-trigger Jev)
 		await preStepHook(
@@ -326,6 +399,12 @@ test("apply: Jev auto-switch operates at step 1 using payload.messages independe
 			async () => ({ kind: "continue" })
 		);
 		assert.equal((eventsOf(session) as any[]).filter((e: any) => e.type === "model/selection").length, 1);
+		assert.equal(inferenceCalls, 1);
+		await preStepHook(
+			{ agent, messages: [currentPrompt as any], turn: 2, step: 1, signal: new AbortController().signal },
+			async () => ({ kind: "enter", messages: [] })
+		);
+		assert.equal(inferenceCalls, 2, "step 1 triggers again on the next turn without a tracker");
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
@@ -334,12 +413,8 @@ test("apply: Jev auto-switch operates at step 1 using payload.messages independe
 test("apply: a Jev-chosen preset without a route changes only the thinking depth", async () => {
 	const mock = createMockContext();
 	const session = createMockSession("jev-inherit-route");
-	const agent = createMockAgent(session, mock.ctx, { provider: "deepseek", model: "deepseek-reasoner" });
-	(mock.ctx.agents as any).rootsList = [agent];
-	// 当前会话：deepseek-reasoner @ low
-	(mock.ctx as any).sessionProjections.setState(session, "modelSelection", {
-		pending: { provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "low" }
-	});
+	const agent = createMockAgent(session, mock.ctx, { provider: "deepseek", model: "deepseek-reasoner", reasoningEffort: "low" });
+	(mock.ctx.agents as any).agentsList = [agent];
 
 	let preStepHook: any = null;
 	(mock.ctx as any).on = (event: string, handler: any) => {
@@ -395,4 +470,3 @@ test("apply: a Jev-chosen preset without a route changes only the thinking depth
 		globalThis.fetch = originalFetch;
 	}
 });
-

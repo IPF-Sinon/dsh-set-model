@@ -122,6 +122,8 @@ Current: deepseek/deepseek-reasoner · reasoning max · preset deep
 
 A switch takes effect from the next step: the plugin appends a `model/selection` event to the session (the same mechanism as the GUI model picker), and the Web UI state stays in sync.
 
+DSH 0.3 captures each step's model before `agent/pre-step`. Jev and Plan selections therefore affect the next unprepared step, never the already-prepared step or its retries. A turn with only one response may still use the previous model for that response.
+
 ## Plan Mode auto-transition
 
 The plugin watches the plan projection state on `agent/pre-step` — zero manual intervention:
@@ -237,8 +239,8 @@ dsh plugin --profile web add github:john-walks-slow/dsh-set-model
 ## Permissions & compatibility
 
 - **No direct side effects (standard path) & lightweight decision network (Jev path)**: the standard path runs without external services, direct network requests, or direct filesystem writes; when autonomous Jev switching is enabled, only a lightweight task summary is sent to the configured Decisions API on the first step of each turn (the current instruction plus the previous assistant response, end-truncated to 2000 characters, together with the policy prompt and the preset list; a 3-second timeout fuse means failures degrade gracefully to warnings without blocking normal turn execution). Changes are recorded strictly via standard Session events (`model/selection`) and projected via Runtime Context and system prompt sections;
-- **Browser half**: the settings page registers a `settings.section` from `lib/client.js` (a build artifact) and only calls DSH's `remote.settings` / `remote.session` RPCs — no network requests of its own
-- **Host version requirement**: DSH `^0.1.7-rc.2 || ^0.2.0-rc.1` (on 0.1.2–0.1.6 the installer reports an explicit plugin/dsh version incompatibility; upgrade DSH)
+- **Browser half**: the settings page registers a `settings.section` from `lib/client.js` and uses DSH's `remote.settings` / `remote.models` RPCs. Jev connectivity checks use the Host proxy. A blank key input preserves the saved key; clearing it requires an explicit choice.
+- **Host version requirement**: DSH `^0.3.0-rc.2`; this local fix targets the DSH 0.3 APIs and does not claim support for older releases.
 - **Dependency declaration**: every DSH runtime package (`cordis`, `dsh-agent`, `dsh-llm`, `dsh-session`, `dsh-tools`, plus optional `dsh-settings`) is declared as a `peerDependency`, so the DSH module resolver routes the plugin's `@deepseek-ai/*` imports to the **host-provided copies** — the plugin never ships or hoists its own copies of them; the only runtime dependency is the leaf schema library `@deepseek-ai/schemastery` (`react` / `esbuild` / `@types/react` build the browser half only; React is provided by the web shell at runtime). Node ≥ 22.5
 - **Failure degradation**: a failed Plan Mode auto-switch only warns and never breaks the step; tool validation failures return a clear error to the agent without polluting session state; a failed settings-page mount only logs to the console and never takes the GUI down
 

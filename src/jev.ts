@@ -10,6 +10,7 @@
  */
 import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
+import type {} from "@deepseek-ai/dsh-subagent";
 import type { Session } from "@deepseek-ai/dsh-session";
 import type { UserMessage } from "@deepseek-ai/dsh-llm";
 import {
@@ -462,7 +463,9 @@ export async function runJevModelInference(
 	if (!session) return false;
 
 	// 跳过子代理会话
-	if (session.header?.parentSession !== undefined || session.header?.origin === "subagent") {
+	try {
+		if (ctx.subagents.rootOf(agent) !== agent) return false;
+	} catch {
 		return false;
 	}
 
@@ -512,7 +515,7 @@ export async function runJevModelInference(
 		if (!decision) return false;
 
 		// 提交前校验 1：若该会话已发起更新的推断或已被取消，则当前结果作废
-		if (manager.getGeneration(session.id) !== gen) {
+		if (controller.signal.aborted || manager.getGeneration(session.id) !== gen) {
 			return false;
 		}
 
@@ -553,7 +556,14 @@ export async function runJevModelInference(
 
 		// 执行模型切换
 		const targetSelection = presetToSelection(targetPreset);
-		await applyModelSelection(agent, ctx, targetSelection, currentConfig.allowedProviders);
+		await applyModelSelection(agent, ctx, targetSelection, currentConfig.allowedProviders, () => {
+			// Model validation awaits provider calls; recheck immediately before the synchronous commit.
+			if (controller.signal.aborted || manager.getGeneration(session.id) !== gen ||
+				!resolveConfigSnapshot(configProvider).jevEnabled || ctx.subagents.rootOf(agent) !== agent ||
+				isPlanModeActive(agent, ctx)) {
+				throw new Error("Jev selection became stale before commit");
+			}
+		});
 
 		const effortText = targetPreset.reasoningEffort ? ` · reasoning: ${targetPreset.reasoningEffort}` : "";
 		const routeText =
@@ -561,7 +571,7 @@ export async function runJevModelInference(
 				? `${targetPreset.provider}/${targetPreset.model}`
 				: "current model";
 		ctx.logger?.info?.(
-			`dsh-set-model: [Jev] auto-switched session ${session.id} to preset "${targetPreset.id}" (${routeText}${effortText}) with confidence ${decision.confidence.toFixed(2)}`
+			`dsh-set-model: [Jev] selected preset "${targetPreset.id}" (${routeText}${effortText}) for session ${session.id}'s next unprepared step with confidence ${decision.confidence.toFixed(2)}`
 		);
 
 		return true;

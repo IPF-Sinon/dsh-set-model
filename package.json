@@ -1,6 +1,6 @@
 {
   "name": "dsh-set-model",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "A DeepSeek Harness (DSH) plugin: through the TypeSafe Jev decision model (it reads each turn's instruction, classifies the task and picks a preset) or through its own tool calls, the agent switches model presets and thinking depth on its own, following the task at hand. Includes set_model / list_models agent tools, preset mode with switch_preset / list_presets, presets that declare reasoning effort only so one model can retune its own thinking depth, a configurable stage-to-preset prompt, plan-mode auto-transition, provider whitelist and context-window guards, active-model runtime context injection, and a bundled Web settings page. 为 DSH 提供的插件：通过 TypeSafe Jev 决策模型（每轮读取指令、判断任务类型并选出档位）或调模工具调用，让 Agent 根据任务场景自主切换模型预设和思考深度。含 set_model / list_models 自主调模工具、switch_preset / list_presets 档位切换、只声明思考强度即可在同一模型上调节思考深度的档位、可配置的「阶段→档位」提示词、Plan 模式自动升降级、Provider 白名单与上下文窗口护栏、活跃模型运行时上下文注入，以及插件自带设置页。",
   "type": "module",
   "main": "./dist/src/index.js",
@@ -22,8 +22,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/build-client.mjs",
     "build:client": "node scripts/build-client.mjs",
-    "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test dist/test/*.test.js",
+    "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.client-test.json --noEmit",
+    "test": "npm run test:host && npm run test:client",
+    "test:host": "tsc -p tsconfig.json && node --test dist/test/*.test.js",
+    "test:client": "tsc -p tsconfig.client-test.json && node --test dist-client-test/test/client*.test.js",
     "prepare": "npm run build",
     "prepublishOnly": "npm test",
     "release": "npm run test && npm version patch && npm pack --pack-destination /tmp"
@@ -77,18 +79,19 @@
     "url": "https://github.com/john-walks-slow/dsh-set-model/issues"
   },
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.5",
+    "dsh": "^0.3.0-rc.2"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "^3.18.5"
+    "@deepseek-ai/schemastery": "~3.20.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4",
-    "@deepseek-ai/dsh-agent": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2",
-    "@deepseek-ai/dsh-llm": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2",
-    "@deepseek-ai/dsh-session": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2",
-    "@deepseek-ai/dsh-settings": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2",
-    "@deepseek-ai/dsh-tools": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-agent": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-session": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-settings": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.2"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-settings": {
@@ -96,18 +99,28 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.0.5",
-    "@deepseek-ai/cordis-plugin-loader": "1.0.6",
-    "@deepseek-ai/cosmokit": "1.8.6",
-    "@deepseek-ai/dsh-agent": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-llm": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-session": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-settings": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.2",
+    "@deepseek-ai/cordis": "4.2.0",
+    "@deepseek-ai/cordis-plugin-group": "1.2.0",
+    "@deepseek-ai/cordis-plugin-include": "1.2.0",
+    "@deepseek-ai/cordis-plugin-loader": "1.2.0",
+    "@deepseek-ai/cordis-plugin-timer": "1.3.0",
+    "@deepseek-ai/cosmokit": "1.10.0",
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-agent-loop-testkit": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-api-settings-controller": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-plan-mode": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session-projection": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-settings": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-subagent": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.2",
     "@types/node": "^22.20.1",
-    "@types/react": "^18.3.12",
+    "@types/react": "~19.3.0",
+    "@types/react-test-renderer": "^19.0.0",
     "esbuild": "^0.28.2",
-    "react": "^18.3.1",
+    "react": "^19.3.1",
+    "react-test-renderer": "19.3.1",
     "typescript": "^5.9.3"
   }
 }

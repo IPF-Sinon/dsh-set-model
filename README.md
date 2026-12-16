@@ -124,6 +124,8 @@ Current: deepseek/deepseek-reasoner · reasoning max · preset deep
 
 切换自下一个 step 生效：插件向会话写入 `model/selection` 事件（与 GUI 模型选择器同一机制），Web UI 状态同步。
 
+DSH 0.3 会在 `agent/pre-step` 之前固定该步骤的模型。因此 Jev 与 Plan 自动选择也只影响下一个尚未准备的步骤，不会改变已准备步骤或其重试；如果本轮只有一次回答，该回答仍可能使用切换前的模型。
+
 ## Plan 模式自动升降级
 
 插件监听 `agent/pre-step` 的 Plan 投影状态变迁，零人工干预：
@@ -239,8 +241,8 @@ dsh plugin --profile web add github:john-walks-slow/dsh-set-model
 ## 权限与兼容
 
 - **零直接副作用（常规路径）与轻量决策网络（Jev 路径）**：常规路径无外部服务、无插件自身网络请求（模型路由与能力查询均经由 DSH 核心 `llm` 服务）、无直接文件系统写入；启用 Jev 自动切模后，仅在回合首步向用户配置的 Jev Decisions API 发送轻量任务摘要（当前指令与上一轮助手回复的尾部 2000 字符、策略提示词、档位清单，带 3 秒熔断超时保护，超时或网络异常仅 warn 降级，绝不阻塞主会话正常进行）。仅通过会话事件 API 写入 `model/selection` 事件（由 DSH 会话系统落盘）并注入一行 Runtime Context 与一段系统提示词
-- **浏览器半**：设置页以 `lib/client.js`（构建产物）注册 `settings.section`，仅调用 DSH 的 `remote.settings` / `remote.session` RPC，不发起自有网络请求
-- **宿主版本要求**：DSH `^0.1.7-rc.2 || ^0.2.0-rc.1`（0.1.2~0.1.6 会得到明确的"插件与 dsh 版本不兼容"安装提示，请升级 DSH）
+- **浏览器半**：设置页以 `lib/client.js`（构建产物）注册 `settings.section`，通过 DSH 的 `remote.settings` / `remote.models` RPC 读写配置与模型目录；Jev 测速通过宿主代理发起请求。空密钥输入保留已保存的密钥，清除需明确选择。
+- **宿主版本要求**：DSH `^0.3.0-rc.2`；此本地修复版针对 DSH 0.3 API，不声明旧版本兼容。
 - **依赖声明**：DSH 运行时包（`cordis`、`dsh-agent`、`dsh-llm`、`dsh-session`、`dsh-tools`，以及可选的 `dsh-settings`）全部声明为 `peerDependencies`——DSH 的模块解析层据此把插件内的 `@deepseek-ai/*` import 路由到**宿主自带副本**，插件绝不携带、也不 hoist 这些包的副本；唯一运行时依赖是纯 schema 库 `@deepseek-ai/schemastery`（`react` / `esbuild` / `@types/react` 只用于构建浏览器半，运行时由 Web 壳提供 React）。Node ≥ 22.5
 - **失败降级**：Plan 模式自动切换失败只 warn 不打断 step；工具校验失败向 Agent 返回明确错误，不污染会话状态；设置页挂载失败只 console.error，不拖垮 GUI
 
